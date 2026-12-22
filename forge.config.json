@@ -1,0 +1,6 @@
+{
+  "spec": "openapi/openapi.json",
+  "specUrl": "https://developer.apple.com/sample-code/app-store-connect/app-store-connect-openapi-specification.zip",
+  "out": "src/api",
+  "commands": "src/cli/commands.json"
+}

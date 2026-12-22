@@ -1,0 +1,47 @@
+{
+  "name": "@raymondelooff/app-store-connect-cli",
+  "version": "0.0.0",
+  "description": "The App Store Connect API from the command line, generated from Apple's OpenAPI specification.",
+  "keywords": [
+    "app-store-connect",
+    "apple",
+    "cli",
+    "ios",
+    "testflight"
+  ],
+  "homepage": "https://github.com/raymondelooff/app-store-connect-cli#readme",
+  "bugs": "https://github.com/raymondelooff/app-store-connect-cli/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/raymondelooff/app-store-connect-cli.git"
+  },
+  "license": "MIT",
+  "author": "Raymon de Looff (https://raymondelooff.nl)",
+  "type": "module",
+  "bin": {
+    "app-store-connect": "dist/app-store-connect.mjs"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "refresh-spec": "node scripts/refresh-spec.mjs",
+    "generate": "node scripts/generate.mjs",
+    "typecheck": "tsc",
+    "build": "npm run generate && npm run typecheck && node scripts/build.mjs",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@cloudflare/forge": "0.5.1",
+    "@types/node": "^24.0.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^6.0.3",
+    "vitest": "^5.1.2"
+  }
+}
