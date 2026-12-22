@@ -1,0 +1,66 @@
+# Checks daily for a new version of Apple's specification and opens a pull
+# request with it. Merging that pull request starts the Release workflow.
+#
+# Never run npm install, a build or tests in this job: it can write to the
+# repository. It starts the Test workflow on the branch instead.
+name: Refresh spec
+
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: refresh-spec
+
+permissions: {}
+
+jobs:
+  refresh:
+    if: github.repository == 'raymondelooff/app-store-connect-cli' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Download the specification
+        run: node scripts/refresh-spec.mjs
+
+      - name: Open or update the pull request
+        env:
+          BRANCH: refresh-spec
+          GH_TOKEN: ${{ github.token }}
+          SPEC: openapi/openapi.json
+        run: |
+          if git diff --quiet -- "$SPEC"; then
+            echo "No new specification"
+            exit 0
+          fi
+
+          API_VERSION=$(node -p 'JSON.parse(require("node:fs").readFileSync(process.env.SPEC, "utf8")).info.version')
+          TITLE="feat: update to App Store Connect API $API_VERSION"
+
+          if ! git fetch origin "$BRANCH" || ! git diff --quiet FETCH_HEAD -- "$SPEC"; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git switch --create "$BRANCH"
+            git commit --message "$TITLE" -- "$SPEC"
+            git push --force origin "$BRANCH"
+            gh workflow run test.yml --ref "$BRANCH"
+          fi
+
+          NUMBER=$(gh pr list --head "$BRANCH" --state open --json number,isCrossRepository --jq '.[] | select(.isCrossRepository | not) | .number')
+          if [ -n "$NUMBER" ]; then
+            gh pr edit "$NUMBER" --title "$TITLE"
+          else
+            gh pr create --head "$BRANCH" --title "$TITLE" --body "Apple published a new specification. Merging this pull request releases it to npm."
+          fi

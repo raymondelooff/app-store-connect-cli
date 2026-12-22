@@ -76,9 +76,7 @@ npm test
 Update `openapi/openapi.json` to Apple's latest version with `npm run refresh-spec`. Never
 edit it by hand: `scripts/openapi.mjs` makes the changes Forge needs when generating.
 
-To release, run the Release workflow. It publishes to npm through
-[trusted publishing](https://docs.npmjs.com/trusted-publishers), from the GitHub
-environment `release`.
+The Refresh spec workflow checks for a new version daily and opens a pull request with it.
 
 ## License
 

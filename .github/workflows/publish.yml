@@ -1,44 +1,51 @@
-# Started by hand: Actions > Release > Run workflow. Publishes the current
-# master to npm and creates the GitHub release, versioned by date as
-# YYYYMMDD.0.N.
+# Started by a new openapi/openapi.json on master, or by hand: Actions >
+# Release > Run workflow. Publishes the current master to npm and creates the
+# GitHub release, versioned by date as YYYYMMDD.0.N.
 #
 # Never rename this file: npm trusted publishing trusts `publish.yml`.
 name: Release
 
 on:
   workflow_dispatch:
+  push:
+    branches: [master]
+    paths: [openapi/openapi.json]
 
 concurrency:
   group: release
 
-permissions:
-  contents: write
-  id-token: write
+permissions: {}
 
 jobs:
-  release:
-    if: github.ref == 'refs/heads/master'
-    environment: release
+  build:
+    if: github.repository == 'raymondelooff/app-store-connect-cli' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 24
+          package-manager-cache: false
 
-      - run: npm ci
+      - run: npm ci --ignore-scripts
 
       - name: Set the version
+        id: version
         run: |
           TODAY=$(date -u +%Y%m%d)
           COUNT=$(git tag -l "$TODAY.0.*" | wc -l)
           VERSION="$TODAY.0.$((COUNT + 1))"
           npm version "$VERSION" --no-git-tag-version
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Generate and build
         run: npm run build
@@ -49,10 +56,40 @@ jobs:
       - name: Pack
         run: npm pack --pack-destination "$RUNNER_TEMP"
 
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: package
+          path: ${{ runner.temp }}/*.tgz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: package
+          path: ${{ runner.temp }}/package
+
+      - name: Tag the version
+        run: gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$VERSION" -f sha="$GITHUB_SHA"
+
       - name: Publish to npm
-        run: npm publish "$RUNNER_TEMP"/*.tgz
+        run: npm publish "$RUNNER_TEMP"/package/*.tgz --ignore-scripts
 
       - name: Create the GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release create "$VERSION" "$RUNNER_TEMP"/*.tgz --target "$GITHUB_SHA" --title "$VERSION" --generate-notes
+        run: gh release create "$VERSION" "$RUNNER_TEMP"/package/*.tgz --verify-tag --title "$VERSION" --generate-notes
