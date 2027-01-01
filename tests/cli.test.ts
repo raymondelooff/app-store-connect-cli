@@ -1,13 +1,15 @@
 // Runs command lines against a mock fetch: the request each one sends, and
 // what is printed for the response.
 import { createHash, generateKeyPairSync, verify } from "node:crypto";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { CredentialsError } from "../src/auth.js";
 import { run } from "../src/cli.js";
 import { table } from "../src/cli/table.js";
+import { type Keyring, linuxKeyring } from "../src/keyring.js";
 
 const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
 const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
@@ -22,15 +24,23 @@ const json = (body: unknown, status = 200, headers = {}) =>
 
 const networkError = () => new TypeError("fetch failed", { cause: new Error("read ECONNRESET") });
 
-function cli({ replies = [json({ data: [] })] as (Response | Error)[], env = credentials as Record<string, string>, stdin = "" } = {}) {
+function cli({ replies = [json({ data: [] })] as (Response | Error)[], env = credentials as Record<string, string>, stdin = "", answers = [] as string[], keyring = undefined as Keyring | undefined } = {}) {
     const requests: Request[] = [];
+    const questions: string[] = [];
     let stdout = "";
     let stderr = "";
     const io = {
         stdout: (text: string) => void (stdout += text),
         stderr: (text: string) => void (stderr += text),
         stdin: () => stdin,
+        prompt: async (question: string) => {
+            questions.push(question);
+            const answer = answers.shift();
+            if (answer === undefined) throw new Error("unexpected question");
+            return answer;
+        },
         env,
+        keyring,
         fetch: (async (input, init) => {
             requests.push(new Request(input, init));
             const reply = replies.shift();
@@ -39,12 +49,15 @@ function cli({ replies = [json({ data: [] })] as (Response | Error)[], env = cre
             return reply;
         }) as typeof fetch,
     };
-    return { run: (...argv: string[]) => run(argv, io), requests, stdout: () => stdout, stderr: () => stderr };
+    return { run: (...argv: string[]) => run(argv, io), requests, questions, stdout: () => stdout, stderr: () => stderr };
 }
 
 const skipDelays = () => vi.spyOn(globalThis, "setTimeout").mockImplementation(((done: () => void) => setImmediate(done)) as never);
 
-afterEach(() => void vi.restoreAllMocks());
+afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+});
 
 describe("requests", () => {
     it("restores Apple's parameter names", async () => {
@@ -161,6 +174,224 @@ describe("credentials", () => {
 
         expect(missing.stderr()).toBe("error: set APP_STORE_CONNECT_ISSUER_ID, APP_STORE_CONNECT_PRIVATE_KEY in the environment\n");
         expect(broken.stderr()).not.toContain("c2VjcmV0");
+    });
+});
+
+describe("auth", () => {
+    const setup = () => {
+        const directory = mkdtempSync(join(tmpdir(), "app-store-connect-cli-"));
+        const keyFile = join(directory, "AuthKey_ABC123.p8");
+        writeFileSync(keyFile, pem);
+        const env = { XDG_CONFIG_HOME: join(directory, "config") };
+        return { directory, env, keyFile, stored: join(env.XDG_CONFIG_HOME, "app-store-connect", "credentials.json") };
+    };
+    const fakeKeyring = (): Keyring => {
+        let item: string | undefined;
+        return { name: "fake keyring", read: () => item, write: (value) => void (item = value), delete: () => void (item = undefined) };
+    };
+    const keyIdOf = (request: Request) => {
+        const [header] = request.headers.get("authorization")!.replace("Bearer ", "").split(".") as [string];
+        return JSON.parse(Buffer.from(header, "base64url").toString()).kid;
+    };
+
+    it("stores a key that Apple accepts, and uses it until logout", async () => {
+        const { env, keyFile, stored } = setup();
+        const login = cli({ env, answers: [keyFile, "", " issuer "] });
+        const list = cli({ env });
+        const status = cli({ env });
+
+        expect(await login.run("auth", "login")).toBe(0);
+        expect(await list.run("apps", "list")).toBe(0);
+        expect(await status.run("auth", "status")).toBe(0);
+
+        expect(login.questions[1]).toBe("Key ID [ABC123]: ");
+        expect(login.requests).toHaveLength(1);
+        expect(JSON.parse(readFileSync(stored, "utf8"))).toEqual({
+            APP_STORE_CONNECT_KEY_ID: "ABC123",
+            APP_STORE_CONNECT_ISSUER_ID: "issuer",
+            APP_STORE_CONNECT_PRIVATE_KEY: pem,
+        });
+        expect(keyIdOf(list.requests[0]!)).toBe("ABC123");
+        expect(JSON.parse(status.stdout())).toEqual({ source: stored, keyId: "ABC123", issuerId: "issuer" });
+
+        expect(await cli({ env }).run("auth", "logout")).toBe(0);
+        expect(existsSync(stored)).toBe(false);
+        const after = cli({ env });
+        expect(await after.run("apps", "list")).toBe(2);
+        expect(after.stderr()).toContain("run app-store-connect auth login, or set APP_STORE_CONNECT_ISSUER_ID");
+    });
+
+    it.skipIf(process.platform === "win32")("keeps the stored key readable by its owner only, also when it is replaced", async () => {
+        const { env, keyFile, stored } = setup();
+        await cli({ env, answers: [keyFile, "", "issuer"] }).run("auth", "login");
+        expect(statSync(stored).mode & 0o777).toBe(0o600);
+
+        writeFileSync(stored, "{}");
+        chmodSync(stored, 0o644);
+        expect(await cli({ env, answers: [keyFile, "", "other"] }).run("auth", "login")).toBe(0);
+
+        expect(statSync(stored).mode & 0o777).toBe(0o600);
+        expect(JSON.parse(readFileSync(stored, "utf8")).APP_STORE_CONNECT_ISSUER_ID).toBe("other");
+    });
+
+    it("stores the key in the keyring instead of a file", async () => {
+        const { env, keyFile, stored } = setup();
+        const keyring = fakeKeyring();
+        const answers = () => [keyFile, "", "issuer"];
+        const list = cli({ env, keyring });
+        const status = cli({ env, keyring });
+
+        expect(await cli({ env, answers: answers() }).run("auth", "login")).toBe(0);
+        expect(await cli({ env, keyring, answers: answers() }).run("auth", "login")).toBe(0);
+        expect(await list.run("apps", "list")).toBe(0);
+        expect(await status.run("auth", "status")).toBe(0);
+
+        expect(existsSync(stored)).toBe(false);
+        expect(keyIdOf(list.requests[0]!)).toBe("ABC123");
+        expect(JSON.parse(status.stdout()).source).toBe("fake keyring");
+
+        expect(await cli({ env, keyring }).run("auth", "logout")).toBe(0);
+        expect(keyring.read()).toBeUndefined();
+    });
+
+    it("falls back to a file with a warning when the keyring does not work, unless --use-keyring requires it", async () => {
+        const { env, keyFile, stored } = setup();
+        const locked = () => {
+            throw new CredentialsError("the keyring is locked");
+        };
+        const keyring = { name: "fake keyring", read: locked, write: locked, delete: locked };
+        const forgetful = { ...fakeKeyring(), write: () => {} };
+        const login = (...flags: string[]) => {
+            const c = cli({ env, keyring, answers: [keyFile, "", "issuer"] });
+            return { ...c, code: c.run("auth", "login", ...flags) };
+        };
+
+        const required = login("--use-keyring");
+        expect(await required.code).toBe(2);
+        expect(required.stderr()).toBe("error: the keyring is locked\n");
+        expect(existsSync(stored)).toBe(false);
+
+        const fallback = login();
+        expect(await fallback.code).toBe(0);
+        expect(fallback.stderr()).toBe("warning: the keyring is locked. The API key is stored in an unencrypted file instead\n");
+        expect(await cli({ env, keyring }).run("apps", "list")).toBe(0);
+
+        const logout = cli({ env, keyring });
+        expect(await logout.run("auth", "logout")).toBe(0);
+        expect(logout.stderr()).toContain("an API key stored there before is not deleted");
+        expect(existsSync(stored)).toBe(false);
+        expect(await cli({ env, keyring }).run("auth", "logout")).toBe(2);
+
+        const optOut = login("--no-use-keyring");
+        expect(await optOut.code).toBe(0);
+        expect(optOut.stderr()).toBe("");
+        expect(existsSync(stored)).toBe(true);
+
+        const lost = cli({ env, keyring: forgetful, answers: [keyFile, "", "issuer"] });
+        expect(await lost.run("auth", "login", "--use-keyring")).toBe(2);
+        expect(lost.stderr()).toContain("did not store the API key");
+    });
+
+    it("does not read the keyring when the environment has a key, or for a dry run", async () => {
+        const read = vi.fn<Keyring["read"]>();
+        const keyring = { ...fakeKeyring(), read };
+
+        expect(await cli({ keyring }).run("apps", "list")).toBe(0);
+        expect(await cli({ env: {}, keyring }).run("apps", "list", "--dry-run")).toBe(0);
+
+        expect(read).not.toHaveBeenCalled();
+    });
+
+    it.skipIf(process.platform === "win32")("keeps the Linux item through secret-tool, with the secret on stdin", () => {
+        const { directory } = setup();
+        const script = `#!/bin/sh
+echo "$@" >> "${directory}/calls"
+case "$1" in
+    store) cat > "${directory}/item" ;;
+    lookup) cat "${directory}/item" 2>/dev/null || exit 1 ;;
+    clear) rm "${directory}/item" 2>/dev/null || exit 1 ;;
+esac
+`;
+        writeFileSync(join(directory, "secret-tool"), script, { mode: 0o755 });
+        vi.stubEnv("PATH", `${directory}:${process.env.PATH}`);
+
+        expect(linuxKeyring.read()).toBeUndefined();
+        linuxKeyring.write("secret\n");
+        expect(linuxKeyring.read()).toBe("secret\n");
+        linuxKeyring.delete();
+        expect(linuxKeyring.read()).toBeUndefined();
+        expect(() => linuxKeyring.delete()).not.toThrow();
+
+        const calls = readFileSync(join(directory, "calls"), "utf8");
+        expect(calls).toContain("store --label=App Store Connect API key service app-store-connect-cli account api-key");
+        expect(calls).not.toContain(Buffer.from("secret\n").toString("base64"));
+    });
+
+    it.skipIf(process.platform === "win32")("reports a Linux keyring that cannot be reached", () => {
+        const { directory } = setup();
+        writeFileSync(join(directory, "secret-tool"), "#!/bin/sh\necho 'no D-Bus' >&2\nexit 1\n", { mode: 0o755 });
+        vi.stubEnv("PATH", `${directory}:${process.env.PATH}`);
+
+        expect(linuxKeyring.read()).toBeUndefined();
+        expect(() => linuxKeyring.write("secret")).toThrow("cannot use the Linux keyring: no D-Bus");
+        expect(() => linuxKeyring.delete()).toThrow("cannot use the Linux keyring: no D-Bus");
+    });
+
+    it("has no Linux item without secret-tool", () => {
+        vi.stubEnv("PATH", setup().directory);
+
+        expect(linuxKeyring.read()).toBeUndefined();
+        expect(() => linuxKeyring.delete()).not.toThrow();
+        expect(() => linuxKeyring.write("secret")).toThrow("secret-tool is not installed");
+    });
+
+    it("does not store a key that Apple rejects, but does when only its role is refused", async () => {
+        const { env, keyFile, stored } = setup();
+        const answers = () => [keyFile, "", "issuer"];
+
+        expect(await cli({ env, answers: answers(), replies: [json({ errors: [] }, 401)] }).run("auth", "login")).toBe(1);
+        expect(existsSync(stored)).toBe(false);
+
+        expect(await cli({ env, answers: answers(), replies: [json({ errors: [] }, 403)] }).run("auth", "login")).toBe(0);
+        expect(existsSync(stored)).toBe(true);
+    });
+
+    it("uses the environment instead of the stored key, and never mixes them", async () => {
+        const { env, keyFile } = setup();
+        const login = cli({ env: { ...env, ...credentials }, answers: [keyFile, "", "issuer"] });
+        const list = cli({ env: { ...env, ...credentials } });
+        const partial = cli({ env: { ...env, APP_STORE_CONNECT_KEY_ID: "key" } });
+
+        expect(await login.run("auth", "login")).toBe(0);
+        expect(await list.run("apps", "list")).toBe(0);
+        expect(await partial.run("apps", "list")).toBe(2);
+
+        expect(login.stderr()).toContain("warning: the API key in the environment is used");
+        expect(keyIdOf(list.requests[0]!)).toBe("key");
+    });
+
+    it.skipIf(process.platform === "win32")("reads a path the way a terminal pastes it", async () => {
+        const { directory, env } = setup();
+        const keyFile = join(directory, "My key.p8");
+        writeFileSync(keyFile, pem);
+
+        for (const answer of [`'${keyFile}'`, `${keyFile.replaceAll(" ", "\\ ")} `]) {
+            expect(await cli({ env, answers: [answer, "ABC123", "issuer"] }).run("auth", "login")).toBe(0);
+        }
+    });
+
+    it.each([
+        [["auth", "nope"], [], "unknown command auth nope"],
+        [["auth", "login", "extra"], [], "usage: app-store-connect auth login"],
+        [["auth", "login"], [""], "Path to the AuthKey_<key id>.p8 file is required"],
+        [["auth", "status"], [], "run app-store-connect auth login"],
+        [["auth", "status", "--no-use-keyring"], [], "Unknown option '--no-use-keyring'"],
+    ])("refuses %j with answers %j", async (argv, answers, message) => {
+        const c = cli({ env: setup().env, answers });
+
+        expect(await c.run(...argv)).toBe(2);
+        expect(c.stderr()).toContain(message);
+        expect(c.requests).toHaveLength(0);
     });
 });
 

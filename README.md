@@ -17,14 +17,33 @@ npm install --global @raymondelooff/app-store-connect-cli
 
 ## Credentials
 
-Create an API key in App Store Connect under Users and Access > Integrations. The CLI
-reads it from the environment only, and signs a token that lasts ten minutes:
+Create an API key in App Store Connect under Users and Access > Integrations, download
+its `AuthKey_<key id>.p8` file and log in:
+
+```sh
+app-store-connect auth login
+```
+
+This asks for the file, the key ID and the issuer ID, checks the key with Apple and stores
+it in the keyring of the system: the Keychain on macOS, and the keyring that `secret-tool`
+uses on Linux (package `libsecret-tools` on Debian and Ubuntu, `libsecret` elsewhere).
+`auth status` shows and checks the key in use, and `auth logout` deletes the stored one.
+
+Without a working keyring, and on Windows, the key is stored unencrypted in
+`~/.config/app-store-connect/credentials.json` (or under `$XDG_CONFIG_HOME`), with a
+warning. On macOS and Linux only you can read that file. `auth login --use-keyring` fails
+instead, and `--no-use-keyring` always uses the file.
+
+In CI, or to keep the key in a secret store, set it in the environment. When any of these
+variables is set, the stored key is not used:
 
 | Variable | Value |
 | --- | --- |
 | `APP_STORE_CONNECT_ISSUER_ID` | Issuer ID |
 | `APP_STORE_CONNECT_KEY_ID` | Key ID |
 | `APP_STORE_CONNECT_PRIVATE_KEY` | Contents of the `AuthKey_<key id>.p8` file |
+
+Each request is signed with a token that lasts ten minutes.
 
 ## Usage
 

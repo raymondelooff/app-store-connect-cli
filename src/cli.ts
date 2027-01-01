@@ -6,13 +6,22 @@ import { ApiError } from "./api/index.js";
 import { CREDENTIALS, CredentialsError, createToken, type Env } from "./auth.js";
 import { type Command, type Flag, table } from "./cli/table.js";
 import { createClient } from "./client.js";
+import {
+    askCredentials,
+    deleteCredentials,
+    loadCredentials,
+    type Prompt,
+    saveCredentials,
+    type Stores,
+    usesEnvironment,
+} from "./credentials.js";
 import { upload } from "./upload.js";
 
-export interface CliIo {
+export interface CliIo extends Stores {
     stdout: (text: string) => void;
     stderr: (text: string) => void;
     stdin: () => string;
-    env: Env;
+    prompt: Prompt;
     fetch: typeof fetch;
 }
 
@@ -61,6 +70,10 @@ function parseFlags(command: Command, args: string[]) {
     for (const [name, flag] of Object.entries(command.flags)) {
         options[name] = { type: flag.type === "boolean" ? "boolean" : "string", multiple: flag.list === true };
     }
+    return parse(args, options);
+}
+
+function parse(args: string[], options: ParseArgsOptionsConfig) {
     try {
         return parseArgs({ args, options, allowPositionals: true, allowNegative: true });
     } catch (error) {
@@ -149,8 +162,9 @@ async function runCommand(path: string, command: Command, args: string[], io: Cl
         return new Response(null, { status: 204 });
     };
     const isDryRun = values["dry-run"] === true;
+    const stored = isDryRun ? undefined : loadCredentials(io);
     const client = createClient({
-        token: () => (isDryRun ? "" : createToken(io.env)),
+        token: () => (stored ? createToken(stored.credentials) : ""),
         fetch: isDryRun ? print : io.fetch,
     });
     const [group, name] = command.call;
@@ -169,6 +183,52 @@ async function runUpload(args: string[], io: CliIo): Promise<void> {
     }
     const asset = parseJson(io.stdin(), "stdin") as Parameters<typeof upload>[1];
     io.stdout(`${toJson(await upload(args[0]!, asset, io.fetch))}\n`);
+}
+
+const AUTH_COMMANDS: Record<string, string> = {
+    login: "Ask for an API key, check it and store it",
+    status: "Show which API key is used, and check it",
+    logout: "Delete the stored API key",
+};
+
+// A key whose role cannot list apps is still a valid key.
+async function checkCredentials(credentials: Env, io: CliIo): Promise<void> {
+    const client = createClient({ token: () => createToken(credentials), fetch: io.fetch });
+    try {
+        await client.apps.list({ limit: 1 });
+    } catch (error) {
+        if (!(error instanceof ApiError) || error.status !== 403) throw error;
+    }
+}
+
+async function runAuth(args: string[], io: CliIo): Promise<void> {
+    const [name, ...rest] = args;
+    if (name === undefined || args.includes("--help")) return io.stdout(authHelp());
+    if (!Object.hasOwn(AUTH_COMMANDS, name)) throw new UsageError(`unknown command auth ${name}; run ${NAME} auth --help`);
+    const { values, positionals } = parse(rest, name === "login" ? { "use-keyring": { type: "boolean" } } : {});
+    if (positionals.length > 0) throw new UsageError(`usage: ${NAME} auth ${name}`);
+
+    const warn = (message: string) => io.stderr(`warning: ${message}\n`);
+    if (name === "logout") {
+        deleteCredentials(io, warn);
+        return io.stdout("No API key is stored\n");
+    }
+    if (name === "login") {
+        const credentials = await askCredentials(io.prompt);
+        await checkCredentials(credentials, io);
+        const location = saveCredentials(io, credentials, values["use-keyring"] as boolean | undefined, warn);
+        io.stdout(`Stored the API key in ${location}\n`);
+        if (usesEnvironment(io.env)) warn("the API key in the environment is used instead of the stored one");
+        return;
+    }
+    const { source, credentials } = loadCredentials(io);
+    await checkCredentials(credentials, io);
+    const status = {
+        source,
+        keyId: credentials.APP_STORE_CONNECT_KEY_ID,
+        issuerId: credentials.APP_STORE_CONNECT_ISSUER_ID,
+    };
+    io.stdout(`${toJson(status)}\n`);
 }
 
 const usage = (path: string, command: Command): string =>
@@ -202,12 +262,25 @@ const groupHelp = (group: string, commands: Record<string, Command>): string =>
         Object.entries(commands).map(([name, command]) => [name, command.http]),
     )}\n`;
 
+const authHelp = (): string =>
+    [
+        `Usage: ${NAME} auth <command>`,
+        `Commands:\n${rows(Object.entries(AUTH_COMMANDS))}`,
+        `Options:\n${rows([
+            ["--use-keyring", "login: fail when the OS keyring does not work, instead of using an unencrypted file"],
+            ["--no-use-keyring", "login: store the key in an unencrypted file"],
+        ])}\n`,
+    ].join("\n\n");
+
 const help = (): string =>
     [
         `Usage: ${NAME} <group> <command> [flags]`,
         `Groups:\n${Object.keys(table).map((group) => `  ${group}`).join("\n")}`,
-        `Other commands:\n${rows([["upload <file>", "Upload a file to the asset that a create command printed, read from stdin"]])}`,
-        `Environment:\n${rows(Object.entries(CREDENTIALS))}`,
+        `Other commands:\n${rows([
+            ["auth <command>", "Log in with an API key, show it or log out"],
+            ["upload <file>", "Upload a file to the asset that a create command printed, read from stdin"],
+        ])}`,
+        `Environment, used instead of the key of auth login:\n${rows(Object.entries(CREDENTIALS))}`,
         `Add --help to a group or command for details.\n`,
     ].join("\n\n");
 
@@ -217,6 +290,7 @@ async function dispatch(argv: string[], io: CliIo): Promise<void> {
     const [group, name, ...args] = argv;
     if (group === undefined || group === "--help") return io.stdout(help());
     if (group === "--version") return io.stdout(`${version()}\n`);
+    if (group === "auth") return runAuth(argv.slice(1), io);
     if (group === "upload") return runUpload(argv.slice(1), io);
 
     const commands = Object.hasOwn(table, group) ? table[group] : undefined;
