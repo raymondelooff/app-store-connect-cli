@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 import { CredentialsError } from "./auth.js";
 import { run } from "./cli.js";
+import { configDirectory } from "./credentials.js";
 import { systemKeyring } from "./keyring.js";
 
 async function prompt(question: string): Promise<string> {
@@ -21,6 +22,6 @@ process.exitCode = await run(process.argv.slice(2), {
     stdin: () => readFileSync(0, "utf8"),
     prompt,
     env: process.env,
-    keyring: systemKeyring(),
+    keyring: systemKeyring(configDirectory(process.env)),
     fetch,
 });

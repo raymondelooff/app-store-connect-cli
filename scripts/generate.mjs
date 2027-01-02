@@ -19,7 +19,8 @@ try {
 
   const out = fromRoot(config.out);
   rmSync(out, { recursive: true, force: true });
-  execFileSync(fromRoot("node_modules/.bin/forge"), ["generate", "--input", input, "--target", "ts", "--out", out], { stdio: "inherit" });
+  const forge = fromRoot("node_modules/@cloudflare/forge/bin/forge.cjs");
+  execFileSync(process.execPath, [forge, "generate", "--input", input, "--target", "ts", "--out", out], { stdio: "inherit" });
 
   const table = commandTable(spec);
   writeFileSync(fromRoot(config.commands), JSON.stringify(table));

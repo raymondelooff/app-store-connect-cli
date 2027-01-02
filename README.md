@@ -25,14 +25,18 @@ app-store-connect auth login
 ```
 
 This asks for the file, the key ID and the issuer ID, checks the key with Apple and stores
-it in the keyring of the system: the Keychain on macOS, and the keyring that `secret-tool`
-uses on Linux (package `libsecret-tools` on Debian and Ubuntu, `libsecret` elsewhere).
-`auth status` shows and checks the key in use, and `auth logout` deletes the stored one.
+it in the keyring of the system: the Keychain on macOS, the keyring that `secret-tool` uses
+on Linux (package `libsecret-tools` on Debian and Ubuntu, `libsecret` elsewhere), and the
+Credential Manager on Windows. `auth status` shows and checks the key in use, and
+`auth logout` deletes the stored one.
 
-Without a working keyring, and on Windows, the key is stored unencrypted in
+Windows needs [`@napi-rs/keyring`](https://www.npmjs.com/package/@napi-rs/keyring) for that.
+`auth login --use-keyring` installs it with npm in `~/.config/app-store-connect/native`.
+
+Without a working keyring the key is stored unencrypted in
 `~/.config/app-store-connect/credentials.json` (or under `$XDG_CONFIG_HOME`), with a
 warning. On macOS and Linux only you can read that file. `auth login --use-keyring` fails
-instead, and `--no-use-keyring` always uses the file.
+instead, and `--no-use-keyring` always uses the file and deletes the key in the keyring.
 
 In CI, or to keep the key in a secret store, set it in the environment. When any of these
 variables is set, the stored key is not used:
@@ -43,7 +47,9 @@ variables is set, the stored key is not used:
 | `APP_STORE_CONNECT_KEY_ID` | Key ID |
 | `APP_STORE_CONNECT_PRIVATE_KEY` | Contents of the `AuthKey_<key id>.p8` file |
 
-Each request is signed with a token that lasts ten minutes.
+The key signs access tokens that last ten minutes. A token is stored with the key and used
+for every request until it is about to expire. With a key from the environment, a token is
+kept in memory and lasts for one command.
 
 ## Usage
 

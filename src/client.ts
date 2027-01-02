@@ -1,5 +1,5 @@
 // Forge's generated client, with what App Store Connect needs passed in
-// through its `fetch` option: a fresh token per request, retries, Apple's own
+// through its `fetch` option: a valid token per request, retries, Apple's own
 // parameter names, and reports as text.
 import { gunzipSync } from "node:zlib";
 import { type Client, createClient as createForgeClient } from "./api/index.js";

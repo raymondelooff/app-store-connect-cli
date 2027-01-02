@@ -3,13 +3,13 @@
 import { readFileSync } from "node:fs";
 import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
 import { ApiError } from "./api/index.js";
-import { CREDENTIALS, CredentialsError, createToken, type Env } from "./auth.js";
+import { CREDENTIALS, CredentialsError, createToken } from "./auth.js";
 import { type Command, type Flag, table } from "./cli/table.js";
 import { createClient } from "./client.js";
 import {
     askCredentials,
     deleteCredentials,
-    loadCredentials,
+    openSession,
     type Prompt,
     saveCredentials,
     type Stores,
@@ -162,9 +162,8 @@ async function runCommand(path: string, command: Command, args: string[], io: Cl
         return new Response(null, { status: 204 });
     };
     const isDryRun = values["dry-run"] === true;
-    const stored = isDryRun ? undefined : loadCredentials(io);
     const client = createClient({
-        token: () => (stored ? createToken(stored.credentials) : ""),
+        token: isDryRun ? () => "" : openSession(io).token,
         fetch: isDryRun ? print : io.fetch,
     });
     const [group, name] = command.call;
@@ -192,8 +191,8 @@ const AUTH_COMMANDS: Record<string, string> = {
 };
 
 // A key whose role cannot list apps is still a valid key.
-async function checkCredentials(credentials: Env, io: CliIo): Promise<void> {
-    const client = createClient({ token: () => createToken(credentials), fetch: io.fetch });
+async function checkToken(token: () => string, io: CliIo): Promise<void> {
+    const client = createClient({ token, fetch: io.fetch });
     try {
         await client.apps.list({ limit: 1 });
     } catch (error) {
@@ -215,14 +214,15 @@ async function runAuth(args: string[], io: CliIo): Promise<void> {
     }
     if (name === "login") {
         const credentials = await askCredentials(io.prompt);
-        await checkCredentials(credentials, io);
-        const location = saveCredentials(io, credentials, values["use-keyring"] as boolean | undefined, warn);
+        const token = createToken(credentials);
+        await checkToken(() => token, io);
+        const location = saveCredentials(io, credentials, token, values["use-keyring"] as boolean | undefined, warn);
         io.stdout(`Stored the API key in ${location}\n`);
         if (usesEnvironment(io.env)) warn("the API key in the environment is used instead of the stored one");
         return;
     }
-    const { source, credentials } = loadCredentials(io);
-    await checkCredentials(credentials, io);
+    const { source, credentials, token } = openSession(io);
+    await checkToken(token, io);
     const status = {
         source,
         keyId: credentials.APP_STORE_CONNECT_KEY_ID,
@@ -267,8 +267,8 @@ const authHelp = (): string =>
         `Usage: ${NAME} auth <command>`,
         `Commands:\n${rows(Object.entries(AUTH_COMMANDS))}`,
         `Options:\n${rows([
-            ["--use-keyring", "login: fail when the OS keyring does not work, instead of using an unencrypted file"],
-            ["--no-use-keyring", "login: store the key in an unencrypted file"],
+            ["--use-keyring", "login: fail when the OS keyring does not work, instead of using an unencrypted file; on Windows, install what it needs"],
+            ["--no-use-keyring", "login: store the key in an unencrypted file, and delete the one in the OS keyring"],
         ])}\n`,
     ].join("\n\n");
 

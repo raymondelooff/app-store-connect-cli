@@ -14,7 +14,8 @@ export const CREDENTIALS = {
 export type Credentials = Record<keyof typeof CREDENTIALS, string>;
 
 const LIFETIME_SECONDS = 10 * 60;
-// Keeps a clock that runs ahead from issuing a token in the future.
+// Keeps a clock that runs ahead from issuing a token in the future, and a
+// clock that runs behind from sending an expired one.
 const CLOCK_SKEW_SECONDS = 60;
 
 export class CredentialsError extends Error {}
@@ -47,4 +48,12 @@ export function createToken(env: Env, now = Date.now()): string {
     const key = readPrivateKey(env.APP_STORE_CONNECT_PRIVATE_KEY!);
     const signature = sign("sha256", Buffer.from(`${header}.${payload}`), { key, dsaEncoding: "ieee-p1363" });
     return `${header}.${payload}.${signature.toString("base64url")}`;
+}
+
+/** Whether a token of `createToken` can still be sent. One from the future was issued while the clock was wrong. */
+export function isCurrentToken(token: string, now = Date.now()): boolean {
+    const payload = token.split(".")[1]!;
+    const { iat, exp } = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    const seconds = now / 1000;
+    return iat <= seconds && seconds < exp - CLOCK_SKEW_SECONDS;
 }

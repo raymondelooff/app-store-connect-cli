@@ -1,7 +1,7 @@
 // Runs command lines against a mock fetch: the request each one sends, and
 // what is printed for the response.
 import { createHash, generateKeyPairSync, verify } from "node:crypto";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { CredentialsError } from "../src/auth.js";
 import { run } from "../src/cli.js";
 import { table } from "../src/cli/table.js";
-import { type Keyring, linuxKeyring } from "../src/keyring.js";
+import { type Keyring, linuxKeyring, windowsKeyring } from "../src/keyring.js";
 
 const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
 const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
@@ -189,10 +189,10 @@ describe("auth", () => {
         let item: string | undefined;
         return { name: "fake keyring", read: () => item, write: (value) => void (item = value), delete: () => void (item = undefined) };
     };
-    const keyIdOf = (request: Request) => {
-        const [header] = request.headers.get("authorization")!.replace("Bearer ", "").split(".") as [string];
-        return JSON.parse(Buffer.from(header, "base64url").toString()).kid;
-    };
+    const tokenOf = (request: Request) => request.headers.get("authorization")!.replace("Bearer ", "");
+    const keyIdOf = (request: Request) => JSON.parse(Buffer.from(tokenOf(request).split(".")[0]!, "base64url").toString()).kid;
+    const MINUTE = 60_000;
+    const setTime = (time: number) => vi.spyOn(Date, "now").mockReturnValue(time);
 
     it("stores a key that Apple accepts, and uses it until logout", async () => {
         const { env, keyFile, stored } = setup();
@@ -210,6 +210,7 @@ describe("auth", () => {
             APP_STORE_CONNECT_KEY_ID: "ABC123",
             APP_STORE_CONNECT_ISSUER_ID: "issuer",
             APP_STORE_CONNECT_PRIVATE_KEY: pem,
+            accessToken: tokenOf(login.requests[0]!),
         });
         expect(keyIdOf(list.requests[0]!)).toBe("ABC123");
         expect(JSON.parse(status.stdout())).toEqual({ source: stored, keyId: "ABC123", issuerId: "issuer" });
@@ -254,6 +255,26 @@ describe("auth", () => {
         expect(keyring.read()).toBeUndefined();
     });
 
+    it("moves the key out of the keyring with --no-use-keyring, but not when Apple rejects the new key", async () => {
+        const { env, keyFile, stored } = setup();
+        const keyring = fakeKeyring();
+        const login = (reply: Response, ...flags: string[]) => {
+            const c = cli({ env, keyring, answers: [keyFile, "", "issuer"], replies: [reply] });
+            return { ...c, code: c.run("auth", "login", ...flags) };
+        };
+        expect(await login(json({ data: [] })).code).toBe(0);
+
+        expect(await login(json({ errors: [] }, 401), "--no-use-keyring").code).toBe(1);
+        expect(keyring.read()).toBeDefined();
+        expect(existsSync(stored)).toBe(false);
+
+        const optOut = login(json({ data: [] }), "--no-use-keyring");
+        expect(await optOut.code).toBe(0);
+        expect(optOut.stderr()).toBe("");
+        expect(keyring.read()).toBeUndefined();
+        expect(JSON.parse(readFileSync(stored, "utf8")).APP_STORE_CONNECT_KEY_ID).toBe("ABC123");
+    });
+
     it("falls back to a file with a warning when the keyring does not work, unless --use-keyring requires it", async () => {
         const { env, keyFile, stored } = setup();
         const locked = () => {
@@ -284,12 +305,111 @@ describe("auth", () => {
 
         const optOut = login("--no-use-keyring");
         expect(await optOut.code).toBe(0);
-        expect(optOut.stderr()).toBe("");
+        expect(optOut.stderr()).toBe("warning: the keyring is locked; an API key stored there before is not deleted\n");
         expect(existsSync(stored)).toBe(true);
 
         const lost = cli({ env, keyring: forgetful, answers: [keyFile, "", "issuer"] });
         expect(await lost.run("auth", "login", "--use-keyring")).toBe(2);
         expect(lost.stderr()).toContain("did not store the API key");
+    });
+
+    it.each(["the keyring", "a file"])("uses the token in %s until it is about to expire, and then replaces it", async (store) => {
+        const { env, keyFile, stored } = setup();
+        const keyring = store === "the keyring" ? fakeKeyring() : undefined;
+        const readToken = () => JSON.parse(keyring?.read() ?? readFileSync(stored, "utf8")).accessToken;
+        const send = async (...argv: string[]) => {
+            const c = cli({ env, keyring, answers: [keyFile, "", "issuer"] });
+            expect(await c.run(...argv)).toBe(0);
+            return tokenOf(c.requests[0]!);
+        };
+        const start = Date.now();
+
+        setTime(start);
+        const first = await send("auth", "login");
+        setTime(start + 8 * MINUTE);
+        expect(await send("apps", "list")).toBe(first);
+        expect(await send("auth", "status")).toBe(first);
+
+        setTime(start + 9 * MINUTE);
+        const second = await send("apps", "list");
+        expect(second).not.toBe(first);
+        expect(readToken()).toBe(second);
+        expect(await send("apps", "list")).toBe(second);
+
+        setTime(start);
+        expect(await send("apps", "list")).not.toBe(second);
+    });
+
+    it("signs and stores a token for a stored key that has none", async () => {
+        const { env } = setup();
+        const keyring = fakeKeyring();
+        keyring.write(JSON.stringify(credentials));
+        const list = cli({ env, keyring });
+
+        expect(await list.run("apps", "list")).toBe(0);
+
+        expect(JSON.parse(keyring.read()!)).toEqual({ ...credentials, accessToken: tokenOf(list.requests[0]!) });
+    });
+
+    it("sends one token for every page, and replaces it during a long run", async () => {
+        const page = (cursor?: string) => json({ data: [], links: { next: cursor && `https://api.appstoreconnect.apple.com/v1/builds?cursor=${cursor}` } });
+        const start = Date.now();
+        const replies = [page("a"), page("b"), page()];
+        const c = cli({ replies });
+        vi.spyOn(Date, "now").mockImplementation(() => start + (replies.length === 1 ? 9 * MINUTE : 0));
+
+        expect(await c.run("builds", "list", "--all")).toBe(0);
+
+        const [first, second, third] = c.requests.map(tokenOf);
+        expect(second).toBe(first);
+        expect(third).not.toBe(first);
+    });
+
+    it("does not write back a key that was replaced or deleted during a run", async () => {
+        const { env } = setup();
+        const start = Date.now();
+        const other = JSON.stringify({ ...credentials, APP_STORE_CONNECT_KEY_ID: "other" });
+
+        for (const change of [(keyring: Keyring) => keyring.write(other), (keyring: Keyring) => keyring.delete()]) {
+            const keyring = fakeKeyring();
+            keyring.write(JSON.stringify(credentials));
+            const next = "https://api.appstoreconnect.apple.com/v1/builds?cursor=a";
+            const replies = [json({ data: [], links: { next } }), json({ data: [], links: {} })];
+            const c = cli({ env, keyring, replies });
+            let expected: string | undefined;
+            vi.spyOn(Date, "now").mockImplementation(() => {
+                if (replies.length === 2) return start;
+                change(keyring);
+                expected = keyring.read();
+                return start + 9 * MINUTE;
+            });
+
+            expect(await c.run("builds", "list", "--all")).toBe(0);
+
+            expect(keyIdOf(c.requests[1]!)).toBe("key");
+            expect(keyring.read()).toBe(expected);
+        }
+    });
+
+    it("sends a request when its token cannot be stored", async () => {
+        const { env } = setup();
+        const write = () => {
+            throw new CredentialsError("the keyring is locked");
+        };
+        const c = cli({ env, keyring: { ...fakeKeyring(), read: () => JSON.stringify(credentials), write } });
+
+        expect(await c.run("apps", "list")).toBe(0);
+        expect(c.stderr()).toBe("");
+    });
+
+    it("leaves nothing but the stored key when it replaces the file", async () => {
+        const { env, keyFile, stored } = setup();
+        const login = () => cli({ env, answers: [keyFile, "", "issuer"] }).run("auth", "login");
+
+        expect(await login()).toBe(0);
+        expect(await login()).toBe(0);
+
+        expect(readdirSync(join(stored, ".."))).toEqual(["credentials.json"]);
     });
 
     it("does not read the keyring when the environment has a key, or for a dry run", async () => {
@@ -342,7 +462,105 @@ esac
 
         expect(linuxKeyring.read()).toBeUndefined();
         expect(() => linuxKeyring.delete()).not.toThrow();
-        expect(() => linuxKeyring.write("secret")).toThrow("secret-tool is not installed");
+        expect(() => linuxKeyring.write("secret")).toThrow("secret-tool is not installed; install it with sudo apt-get install libsecret-tools");
+    });
+
+    describe("the Windows Credential Manager", () => {
+        const installModule = (directory: string, source: string) => {
+            const path = join(directory, "native", "node_modules", "@napi-rs", "keyring");
+            mkdirSync(path, { recursive: true });
+            writeFileSync(join(path, "index.js"), source);
+        };
+        const moduleSource = `
+const items = new Map();
+exports.Entry = class {
+    constructor(service, account) { this.name = service + "/" + account; }
+    getSecret() { return items.get(this.name) ?? null; }
+    setSecret(secret) { items.set(this.name, [...secret]); }
+    deleteCredential() { return items.delete(this.name); }
+};`;
+
+        it("keeps the item through the native module", () => {
+            const { directory } = setup();
+            installModule(directory, moduleSource);
+            const keyring = windowsKeyring(directory);
+
+            expect(keyring.read()).toBeUndefined();
+            keyring.write("secret é\n");
+            expect(keyring.read()).toBe("secret é\n");
+            keyring.delete();
+            expect(keyring.read()).toBeUndefined();
+            expect(() => keyring.delete()).not.toThrow();
+        });
+
+        it("reports a failure, and has no item without the module", () => {
+            const { directory } = setup();
+            const keyring = windowsKeyring(directory);
+
+            expect(keyring.read()).toBeUndefined();
+            expect(() => keyring.delete()).not.toThrow();
+            expect(() => keyring.write("secret")).toThrow("@napi-rs/keyring is not installed");
+
+            installModule(directory, 'exports.Entry = class { getSecret() { throw new Error("access denied"); } };');
+            expect(() => keyring.read()).toThrow("cannot use the Windows Credential Manager: access denied");
+        });
+
+        it.skipIf(process.platform === "win32")("installs the module once, and only for a login with --use-keyring", async () => {
+            const { directory, env, keyFile, stored } = setup();
+            const source = join(directory, "module.js");
+            writeFileSync(source, moduleSource);
+            const npm = `#!/bin/sh
+echo "$@" >> "${directory}/calls"
+mkdir -p node_modules/@napi-rs/keyring
+cp "${source}" node_modules/@napi-rs/keyring/index.js
+`;
+            writeFileSync(join(directory, "npm"), npm, { mode: 0o755 });
+            vi.stubEnv("PATH", `${directory}:${process.env.PATH}`);
+            const keyring = windowsKeyring(directory);
+            const login = (...flags: string[]) => {
+                const c = cli({ env, keyring, answers: [keyFile, "", "issuer"] });
+                return { ...c, code: c.run("auth", "login", ...flags) };
+            };
+
+            const fallback = login();
+            expect(await fallback.code).toBe(0);
+            expect(fallback.stderr()).toContain("@napi-rs/keyring is not installed, which app-store-connect auth login --use-keyring does");
+            expect(existsSync(stored)).toBe(true);
+            expect(existsSync(join(directory, "calls"))).toBe(false);
+
+            expect(await login("--use-keyring").code).toBe(0);
+            expect(await login("--use-keyring").code).toBe(0);
+            expect(await login().code).toBe(0);
+            expect(existsSync(stored)).toBe(false);
+            expect(JSON.parse(keyring.read()!).APP_STORE_CONNECT_KEY_ID).toBe("ABC123");
+            expect(readFileSync(join(directory, "calls"), "utf8")).toBe("install --ignore-scripts --no-audit --no-fund --loglevel=error\n");
+            expect(JSON.parse(readFileSync(join(directory, "native", "package.json"), "utf8")).dependencies).toEqual({ "@napi-rs/keyring": "2.1.3" });
+        });
+
+        it.skipIf(process.platform === "win32")("fails a login with --use-keyring when the module cannot be installed", async () => {
+            const { directory, env, keyFile, stored } = setup();
+            writeFileSync(join(directory, "npm"), "#!/bin/sh\necho 'no network' >&2\nexit 1\n", { mode: 0o755 });
+            vi.stubEnv("PATH", `${directory}:${process.env.PATH}`);
+            const c = cli({ env, keyring: windowsKeyring(directory), answers: [keyFile, "", "issuer"] });
+
+            expect(await c.run("auth", "login", "--use-keyring")).toBe(2);
+            expect(c.stderr()).toBe("error: cannot use the Windows Credential Manager: no network\n");
+            expect(existsSync(stored)).toBe(false);
+        });
+
+        it.runIf(process.platform === "win32")("installs and uses the real module", () => {
+            const keyring = windowsKeyring(setup().directory);
+            keyring.install!();
+            const value = JSON.stringify({ ...credentials, accessToken: "x".repeat(500) });
+
+            try {
+                keyring.write(value);
+                expect(keyring.read()).toBe(value);
+            } finally {
+                keyring.delete();
+            }
+            expect(keyring.read()).toBeUndefined();
+        }, 2 * MINUTE);
     });
 
     it("does not store a key that Apple rejects, but does when only its role is refused", async () => {

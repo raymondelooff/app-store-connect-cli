@@ -1,60 +1,122 @@
 // Where the API key comes from: the environment, or what `auth login` stored in
 // the keyring of the operating system or in a file that only its owner can read.
-// Both hold the names and values of the environment variables as JSON.
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+// Both hold the names and values of the environment variables as JSON, with the
+// access token that was last signed with the key.
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { CREDENTIALS, type Credentials, CredentialsError, type Env } from "./auth.js";
+import { CREDENTIALS, type Credentials, CredentialsError, createToken, type Env, isCurrentToken } from "./auth.js";
 import type { Keyring } from "./keyring.js";
 
 export type Prompt = (question: string) => Promise<string>;
 
 export interface Stores {
     env: Env;
-    /** Only on macOS and Linux. */
+    /** Only on macOS, Linux and Windows. */
     keyring?: Keyring;
 }
 
-function filePath(env: Env): string {
-    return join(env.XDG_CONFIG_HOME || join(homedir(), ".config"), "app-store-connect", "credentials.json");
+interface ApiKey {
+    source: string;
+    credentials: Env;
+    accessToken?: string;
 }
+
+interface StoredApiKey extends ApiKey {
+    write: (json: string) => void;
+}
+
+export interface Session {
+    source: string;
+    credentials: Env;
+    /** The token for the next request. */
+    token: () => string;
+}
+
+export const configDirectory = (env: Env): string =>
+    join(env.XDG_CONFIG_HOME || join(homedir(), ".config"), "app-store-connect");
+
+const filePath = (env: Env): string => join(configDirectory(env), "credentials.json");
 
 /** One variable is enough to use the environment, so that two API keys are never mixed. */
 export const usesEnvironment = (env: Env): boolean => Object.keys(CREDENTIALS).some((name) => env[name]);
 
-function readStored({ env, keyring }: Stores): { source: string; json: string } | undefined {
-    const path = filePath(env);
-    if (existsSync(path)) return { source: path, json: readFileSync(path, "utf8") };
-    const json = keyring?.read();
-    return keyring && json !== undefined ? { source: keyring.name, json } : undefined;
+const serialize = (credentials: Env, accessToken: string): string => JSON.stringify({ ...credentials, accessToken }, null, 2);
+
+function parseStored(source: string, json: string, write: StoredApiKey["write"]): StoredApiKey {
+    try {
+        const { accessToken, ...credentials } = JSON.parse(json);
+        return { source, credentials, accessToken, write };
+    } catch {
+        throw new CredentialsError(`the API key in ${source} is damaged; run app-store-connect auth login`);
+    }
 }
 
-export function loadCredentials(stores: Stores): { source: string; credentials: Env } {
-    if (usesEnvironment(stores.env)) return { source: "environment", credentials: stores.env };
-    const stored = readStored(stores);
-    if (!stored) {
+function readStored({ env, keyring }: Stores): StoredApiKey | undefined {
+    const path = filePath(env);
+    if (existsSync(path)) return parseStored(path, readFileSync(path, "utf8"), (json) => void writeFile(path, json));
+    const json = keyring?.read();
+    return keyring && json !== undefined ? parseStored(keyring.name, json, keyring.write) : undefined;
+}
+
+const isSameKey = (a: Env, b: Env): boolean => Object.keys(CREDENTIALS).every((name) => a[name] === b[name]);
+
+/**
+ * Signs a token and stores it with its API key, unless another process did that
+ * first. A key that was replaced or deleted in the meantime is not written back,
+ * and one from the environment is never stored. Storing only saves work for the
+ * next command, so the token is also good when that fails.
+ */
+function renewToken(stores: Stores, credentials: Env): string {
+    const token = createToken(credentials);
+    if (usesEnvironment(stores.env)) return token;
+    try {
+        const stored = readStored(stores);
+        if (!stored || !isSameKey(stored.credentials, credentials)) return token;
+        if (stored.accessToken && isCurrentToken(stored.accessToken)) return stored.accessToken;
+        stored.write(serialize(credentials, token));
+    } catch {
+        return token;
+    }
+    return token;
+}
+
+/** Finds the API key, and uses one token for every request until it is about to expire. */
+export function openSession(stores: Stores): Session {
+    const apiKey: ApiKey | undefined = usesEnvironment(stores.env) ? { source: "environment", credentials: stores.env } : readStored(stores);
+    if (!apiKey) {
         const names = Object.keys(CREDENTIALS).join(", ");
         throw new CredentialsError(`run app-store-connect auth login, or set ${names} in the environment`);
     }
-    try {
-        return { source: stored.source, credentials: JSON.parse(stored.json) };
-    } catch {
-        throw new CredentialsError(`the API key in ${stored.source} is damaged; run app-store-connect auth login`);
-    }
+    const { source, credentials } = apiKey;
+    let token = apiKey.accessToken;
+    return {
+        source,
+        credentials,
+        token: () => {
+            if (!token || !isCurrentToken(token)) token = renewToken(stores, credentials);
+            return token;
+        },
+    };
 }
 
 type Warn = (message: string) => void;
 
-export function deleteCredentials({ env, keyring }: Stores, warn: Warn): void {
-    const path = filePath(env);
-    const isInFile = existsSync(path);
-    rmSync(path, { force: true });
+// A key in the file is used before the one in the keyring.
+function deleteUnusedItem(keyring: Keyring | undefined, warn: Warn): void {
     try {
         keyring?.delete();
     } catch (error) {
-        if (!isInFile) throw error;
         warn(`${(error as Error).message}; an API key stored there before is not deleted`);
     }
+}
+
+export function deleteCredentials({ env, keyring }: Stores, warn: Warn): void {
+    const path = filePath(env);
+    if (!existsSync(path)) return keyring?.delete();
+    rmSync(path, { force: true });
+    deleteUnusedItem(keyring, warn);
 }
 
 function writeKeyring(keyring: Keyring | undefined, json: string): string {
@@ -64,23 +126,36 @@ function writeKeyring(keyring: Keyring | undefined, json: string): string {
     return keyring.name;
 }
 
+// Replaces the file in one step, because other commands read it at any time. A
+// file that exists would also keep its own permissions when it is written to.
 function writeFile(path: string, json: string): string {
+    const replacement = `${path}.${randomUUID()}`;
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    // A file that exists keeps its own permissions when it is written to.
-    rmSync(path, { force: true });
-    writeFileSync(path, json, { mode: 0o600, flag: "wx" });
+    try {
+        writeFileSync(replacement, json, { mode: 0o600, flag: "wx" });
+        renameSync(replacement, path);
+    } finally {
+        rmSync(replacement, { force: true });
+    }
     return path;
 }
 
 /**
- * Stores the key where `loadCredentials` finds it first, and returns where that
- * is. Without a choice for or against the keyring, the file is the fallback.
+ * Stores the key and its token where `openSession` finds them first, and returns
+ * where that is. Without a choice for or against the keyring, the file is the
+ * fallback. Only a choice for the keyring installs what it needs.
  */
-export function saveCredentials({ env, keyring }: Stores, credentials: Credentials, useKeyring: boolean | undefined, warn: Warn): string {
+export function saveCredentials(stores: Stores, credentials: Credentials, accessToken: string, useKeyring: boolean | undefined, warn: Warn): string {
+    const { env, keyring } = stores;
     const path = filePath(env);
-    const json = JSON.stringify(credentials, null, 2);
-    if (useKeyring === false) return writeFile(path, json);
+    const json = serialize(credentials, accessToken);
+    if (useKeyring === false) {
+        writeFile(path, json);
+        deleteUnusedItem(keyring, warn);
+        return path;
+    }
     try {
+        if (useKeyring) keyring?.install?.();
         const location = writeKeyring(keyring, json);
         rmSync(path, { force: true });
         return location;
